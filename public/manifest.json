@@ -1,0 +1,18 @@
+{
+  "name": "The Complaint Registry",
+  "short_name": "Complaints",
+  "description": "A meticulous record of grievances, grumbles & general dissatisfaction",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#1a1a2e",
+  "theme_color": "#c4973b",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
