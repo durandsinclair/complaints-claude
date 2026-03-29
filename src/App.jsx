@@ -44,6 +44,7 @@ const supa = {
   getSessions: (u,k) => supaFetch(u,k,"GET","sessions?order=created_at.desc&limit=50"),
   getSessionComplaints: (u,k,sid) => supaFetch(u,k,"GET",`complaints?session_id=eq.${sid}&order=complained_at.asc`),
   deleteSession: (u,k,id) => supaFetch(u,k,"DELETE",`sessions?id=eq.${id}`),
+  closeActiveSessions: (u,k) => supaFetch(u,k,"PATCH","sessions?is_active=eq.true",{is_active:false,ended_at:new Date().toISOString()}),
 };
 
 async function analyzeUtterance(text) {
@@ -107,12 +108,24 @@ export default function App() {
   const processingQueueRef = useRef([]);
   const isProcessingRef = useRef(false);
   const listeningRef = useRef(false);
+  const sessionIdRef = useRef(null);
+  const sessionStartRef = useRef(null);
+  const complaintsCountRef = useRef(0);
 
   // Load Supabase config on mount
   useEffect(() => {
     const config = getSupaConfig();
     if (config) { setSupaUrl(config.url); setSupaKey(config.key); setDbConnected(true); }
   }, []);
+
+  useEffect(() => { sessionIdRef.current = sessionId; }, [sessionId]);
+  useEffect(() => { sessionStartRef.current = sessionStart; }, [sessionStart]);
+  useEffect(() => { complaintsCountRef.current = complaints.length; }, [complaints.length]);
+
+  // Close any stale active sessions left over from previous page loads / crashes
+  useEffect(() => {
+    if (dbConnected && supaUrl && supaKey) supa.closeActiveSessions(supaUrl, supaKey).catch(() => {});
+  }, [dbConnected, supaUrl, supaKey]);
 
   useEffect(() => {
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -194,21 +207,44 @@ export default function App() {
   }, [dbConnected, sessionId, sessionStart, complaints, supaUrl, supaKey]);
 
   const toggleListening = useCallback(() => {
-    if (isListening) { listeningRef.current=false; recognitionRef.current?.stop(); recognitionRef.current=null; setIsListening(false); return; }
+    if (isListening) { listeningRef.current=false; recognitionRef.current?.stop(); recognitionRef.current=null; setIsListening(false); if(sessionStart)endSession(); return; }
     const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SR) { setSpeechSupported(false); return; }
     const recognition = new SR();
     recognition.continuous=true; recognition.interimResults=true; recognition.lang="en-AU";
     recognition.onresult=(event)=>{let interim="";for(let i=event.resultIndex;i<event.results.length;i++){const t=event.results[i][0].transcript;if(event.results[i].isFinal){setTranscriptLines(p=>[...p,{text:t.trim(),time:new Date()}]);setInterimText("");enqueueForAnalysis(t.trim());}else interim+=t;}if(interim)setInterimText(interim);};
-    recognition.onerror=(e)=>{if(e.error==="not-allowed")setError("Microphone denied.");else if(e.error!=="no-speech"&&e.error!=="aborted")setError(`Speech: ${e.error}`);};
+    recognition.onerror=(e)=>{if(e.error==="not-allowed")setError("Microphone access denied. Allow microphone for this site in your browser settings, then reload.");else if(e.error!=="no-speech"&&e.error!=="aborted")setError(`Speech: ${e.error}`);};
     recognition.onend=()=>{if(listeningRef.current)try{recognition.start();}catch(e){}};
     recognitionRef.current=recognition; listeningRef.current=true;
     if(!sessionStart)startSession();
     setError(null);
     try{recognition.start();setIsListening(true);}catch(e){setError("Could not start speech recognition.");}
-  }, [isListening, sessionStart, enqueueForAnalysis, startSession]);
+  }, [isListening, sessionStart, enqueueForAnalysis, startSession, endSession]);
 
   useEffect(()=>{return()=>{listeningRef.current=false;recognitionRef.current?.stop();};},[]);
+
+  // End session in DB when browser tab closes or navigates away
+  useEffect(() => {
+    const handleUnload = () => {
+      const sid = sessionIdRef.current;
+      const start = sessionStartRef.current;
+      const count = complaintsCountRef.current;
+      if (sid && start && supaUrl && supaKey) {
+        const dur = Math.floor((Date.now() - start) / 60000);
+        const rate = dur > 0 ? parseFloat((count / dur * 60).toFixed(1)) : 0;
+        fetch(`${supaUrl}/rest/v1/sessions?id=eq.${sid}`, {
+          method: "PATCH",
+          headers: { "apikey": supaKey, "Authorization": `Bearer ${supaKey}`, "Content-Type": "application/json" },
+          body: JSON.stringify({ is_active: false, ended_at: new Date().toISOString(), duration_minutes: dur, total_complaints: count, complaints_per_hour: rate }),
+          keepalive: true
+        });
+        sessionIdRef.current = null;
+      }
+    };
+    window.addEventListener("pagehide", handleUnload);
+    window.addEventListener("beforeunload", handleUnload);
+    return () => { window.removeEventListener("pagehide", handleUnload); window.removeEventListener("beforeunload", handleUnload); };
+  }, [supaUrl, supaKey]);
 
   const handleManualSubmit = () => {
     if(!manualInput.trim()||processing)return;
@@ -268,7 +304,7 @@ export default function App() {
 
         {/* Nav */}
         <div style={{display:"flex",gap:6,marginBottom:20,flexWrap:"wrap"}}>
-          <button className={`btn ${view==="live"?"btn-gold":"btn-outline"}`} onClick={()=>setView("live")} style={{fontSize:13,padding:"8px 16px"}}><Mic size={14}/> Live</button>
+          <button className={`btn ${view==="live"?"btn-gold":"btn-outline"}`} onClick={()=>{if(view==="live"&&isListening){toggleListening();}else{setView("live");}}} style={{fontSize:13,padding:"8px 16px"}}><Mic size={14}/> Live</button>
           <button className={`btn ${view==="history"?"btn-gold":"btn-outline"}`} onClick={()=>{setView("history");loadHistory();}} disabled={!dbConnected} style={{fontSize:13,padding:"8px 16px"}}><History size={14}/> History</button>
           <button className={`btn ${view==="settings"?"btn-gold":"btn-outline"}`} onClick={()=>setView("settings")} style={{fontSize:13,padding:"8px 16px"}}><Settings size={14}/> Database</button>
           {dbConnected&&<span style={{...mono,fontSize:11,color:"#5b8c6e",display:"flex",alignItems:"center",gap:4,marginLeft:"auto"}}><span style={{width:7,height:7,borderRadius:"50%",background:"#5b8c6e",display:"inline-block"}}/>Connected</span>}
